@@ -6,7 +6,7 @@
  */
 
 window.__ModuleLoader__.load({
-	id: '@local/wechat-official-account',
+	id: '@mysterycode-liwen/dsh-wechat-official-account',
 	factory(require) {
 		const React = require('react');
 		const { useState, useEffect, useCallback, useRef } = React;

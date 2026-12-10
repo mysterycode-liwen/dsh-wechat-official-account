@@ -1,6 +1,6 @@
 {
   "name": "@mysterycode-liwen/dsh-wechat-official-account",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": false,
   "type": "module",
   "description": "通过微信公众平台 API 管理公众号：素材、草稿、发布与账号状态。",
