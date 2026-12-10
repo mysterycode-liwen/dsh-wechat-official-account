@@ -33,6 +33,144 @@ window.__ModuleLoader__.load({
 			return data;
 		}
 
+		/* vault-bridge-client — 侧边栏「凭据保险箱」加密桥客户端（零依赖）。
+		 * 只使用 window.crypto.subtle / btoa / atob / TextEncoder / TextDecoder。
+		 * 真实密钥只存在于保险箱自己的 localStorage；Host 侧仅能读到脱敏元数据，
+		 * 因此读取真实 AppSecret 必须走浏览器侧这个桥。未安装保险箱时
+		 * isAvailable() 为 false、query() 抛 NOT_INSTALLED，调用方静默降级。
+		 * 每次查询临时协商 ECDH(P-256)+AES-GCM 会话密钥，一次性、60 秒过期。
+		 */
+		function createVaultV1Client(options) {
+			options = options || {};
+			// 插件申报的身份。保险箱只返回「可访问插件」列表包含此 id 的凭据。
+			var callerId = typeof options.callerId === 'string' && options.callerId.trim() ? options.callerId.trim() : '';
+			var win = options.window || (typeof window !== 'undefined' ? window : null);
+			var BRIDGE_KEY = '@mysterycode-liwen/dsh-credential-vault/bridge/v1';
+			var REGISTRY_KEY = '@mysterycode-liwen/dsh-credential-vault/registry/v1';
+			// 创建时把自己登记进保险箱「可访问插件」下拉，无需改动保险箱本身。
+			function selfRegister() {
+				try {
+					if (!win) return;
+					var g = win[REGISTRY_KEY];
+					if (!g || !Array.isArray(g.plugins)) { g = { version: 1, plugins: [] }; win[REGISTRY_KEY] = g; }
+					if (!callerId) return;
+					var label = (typeof options.label === 'string' && options.label.trim()) ? options.label.trim() : callerId;
+					for (var i = 0; i < g.plugins.length; i++) {
+						if (g.plugins[i] && g.plugins[i].id === callerId) return;
+					}
+					g.plugins.push({ id: callerId, label: label });
+				} catch (e) {}
+			}
+			function cryptoObj() {
+				return (win && win.crypto) || (typeof globalThis !== 'undefined' && globalThis.crypto) || null;
+			}
+			function subtle() {
+				var c = cryptoObj();
+				return c && c.subtle ? c.subtle : null;
+			}
+			function randomFill(bytes) {
+				var c = cryptoObj();
+				if (!c || !c.getRandomValues) throw new Error('NO_CRYPTO');
+				c.getRandomValues(bytes);
+				return bytes;
+			}
+			function toB64u(bytes) {
+				var s = '';
+				for (var i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+				var btoaFn = options.btoa || (typeof btoa === 'function' ? btoa : (win && win.btoa));
+				return btoaFn(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+			}
+			function fromB64u(str) {
+				var s = String(str).replace(/-/g, '+').replace(/_/g, '/');
+				while (s.length % 4) s += '=';
+				var atobFn = options.atob || (typeof atob === 'function' ? atob : (win && win.atob));
+				var bin = atobFn(s), out = new Uint8Array(bin.length);
+				for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+				return out;
+			}
+			function enc(str) { return new TextEncoder().encode(str); }
+			function dec(bytes) { return new TextDecoder().decode(bytes); }
+			function bridge() {
+				if (!win || !win[BRIDGE_KEY]) return null;
+				var b = win[BRIDGE_KEY];
+				return b && b.version === 1 && typeof b.hello === 'function' && typeof b.query === 'function' ? b : null;
+			}
+			function generatePair(s) {
+				return s.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+			}
+			function deriveKey(s, priv, peerJwk) {
+				return s.importKey('jwk', peerJwk, { name: 'ECDH', namedCurve: 'P-256' }, false, [])
+					.then(function (pub) { return s.deriveBits({ name: 'ECDH', public: pub }, priv, 256); })
+					.then(function (bits) { return s.importKey('raw', bits, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']); });
+			}
+			function seal(s, key, obj) {
+				var iv = randomFill(new Uint8Array(12));
+				return s.encrypt({ name: 'AES-GCM', iv: iv }, key, enc(JSON.stringify(obj)))
+					.then(function (ct) { return { iv: toB64u(iv), ciphertext: toB64u(new Uint8Array(ct)) }; });
+			}
+			function open(s, key, payload) {
+				if (!payload || typeof payload.iv !== 'string' || typeof payload.ciphertext !== 'string') {
+					return Promise.reject(new Error('BAD_CIPHERTEXT'));
+				}
+				return s.decrypt({ name: 'AES-GCM', iv: fromB64u(payload.iv) }, key, fromB64u(payload.ciphertext))
+					.then(function (plain) { return JSON.parse(dec(new Uint8Array(plain))); });
+			}
+			function isAvailable() { return !!bridge(); }
+			function query(criteria) {
+				criteria = criteria || {};
+				var b = bridge();
+				if (!b) return Promise.reject(new Error('NOT_INSTALLED'));
+				var s = subtle();
+				if (!s) return Promise.reject(new Error('NO_CRYPTO'));
+				var vaultPub, sessionId, priv, aes;
+				return Promise.resolve(b.hello())
+					.then(function (hello) {
+						if (!hello || !hello.sessionId || !hello.publicKeyJwk) throw new Error('BAD_HELLO');
+						sessionId = hello.sessionId;
+						vaultPub = hello.publicKeyJwk;
+						return generatePair(s);
+					})
+					.then(function (kp) {
+						priv = kp.privateKey;
+						return s.exportKey('jwk', kp.publicKey);
+					})
+					.then(function (pubJwk) {
+						return deriveKey(s, priv, vaultPub).then(function (key) {
+							aes = key;
+							return seal(s, aes, {
+								category: criteria.category || 'all',
+								title: criteria.title || '',
+								limit: criteria.limit || 100,
+								callerId: callerId
+							}).then(function (sealed) {
+								return b.query({
+									sessionId: sessionId,
+									publicKeyJwk: pubJwk,
+									iv: sealed.iv,
+									ciphertext: sealed.ciphertext
+								});
+							});
+						});
+					})
+					.then(function (result) {
+						if (!result) throw new Error('NO_RESPONSE');
+						if (result.error) throw new Error(result.error);
+						return open(s, aes, result);
+					})
+					.then(function (plain) { return plain && Array.isArray(plain.entries) ? plain.entries : []; });
+			}
+			function secretOf(entry) {
+				if (!entry) return '';
+				var keys = ['password', 'keyValue', 'apiKey', 'content', 'appSecret', 'token', 'encodingAesKey', 'uploadKey'];
+				for (var i = 0; i < keys.length; i++) {
+					if (typeof entry[keys[i]] === 'string' && entry[keys[i]]) return entry[keys[i]];
+				}
+				return '';
+			}
+			selfRegister();
+			return { version: 1, isAvailable: isAvailable, query: query, secretOf: secretOf };
+		}
+
 		// ---- 图标组件：宿主给 size，选中态由宿主负责 ----
 		function WechatSidebarIcon({ size = 20 }) {
 			return h('svg', { width: size, height: size, viewBox: '0 0 36 36', 'aria-hidden': true },
@@ -584,12 +722,47 @@ window.__ModuleLoader__.load({
 			const [error, setError] = useState('');
 			const [msg, setMsg] = useState('');
 
+			// 凭据保险箱加密桥：未安装保险箱时 isAvailable() 为 false，入口自动隐藏，用户无感。
+			const vaultRef = useRef(null);
+			if (!vaultRef.current) {
+				vaultRef.current = createVaultV1Client({ callerId: 'dsh-wechat-official-account', label: '微信公众号' });
+			}
+			const vaultAvailable = vaultRef.current.isAvailable();
+			const [vaultOpen, setVaultOpen] = useState(false);
+			const [vaultEntries, setVaultEntries] = useState(null);
+			const [vaultBusy, setVaultBusy] = useState(false);
+			const [vaultError, setVaultError] = useState('');
+
+			async function openVaultPicker() {
+				setVaultOpen(true); setVaultEntries(null); setVaultError(''); setVaultBusy(true);
+				try {
+					// 查询所有类型：保险箱只返回授权给本插件的凭据，放宽 category 不会越权。
+					// 优先取微信公众号类型；账号密码等其他类型里保存的 AppID/AppSecret 同样可用。
+					const list = await vaultRef.current.query({ category: 'all', limit: 100 });
+					setVaultEntries(list);
+				} catch (e) {
+					setVaultEntries([]);
+					setVaultError(e && e.message ? e.message : String(e));
+				} finally { setVaultBusy(false); }
+			}
+
+			function pickVault(entry) {
+				// AppID 是元数据（不脱敏），AppSecret 是真实值，仅留在内存后写入 Host 凭据记录。
+				const id = entry.appId || entry.appid || entry.username || '';
+				const secret = vaultRef.current.secretOf(entry);
+				if (id) setAppId(id);
+				if (secret) setAppSecret(secret);
+				setVaultOpen(false);
+				setError('');
+				setMsg(id && secret ? '已从保险箱填入 AppID 与 AppSecret，请点击「保存凭据」生效。' : '该凭据缺少 AppID 或 AppSecret 字段，请补全后手动填写。');
+			}
+
 			async function save() {
 				setBusy(true); setError(''); setMsg('');
 				try {
 					await api('/credential', { method: 'POST', body: { appId, appSecret } });
 					setAppSecret('');
-					setMsg('已保存到侧边栏凭据保险箱');
+					setMsg('已保存凭据（供公众号接口与 Agent 工具使用）');
 					await refreshStatus();
 				} catch (e) { setError(e.message); }
 				finally { setBusy(false); }
@@ -614,21 +787,34 @@ window.__ModuleLoader__.load({
 					status?.configured ? '凭据已配置' : '尚未配置凭据',
 				),
 				h('p', { className: 'wx-muted wx-small' },
-					'凭据保存在侧边栏「凭据保险箱」，不会写入插件配置或发送到微信以外的服务。',
+					'可从侧边栏「凭据保险箱」加密读取 AppID/AppSecret（需先安装保险箱并授权本插件）；也可手动填写。凭据只安全存储，不发送到微信以外的服务。',
 				),
 				h(ErrorBar, { message: error }),
 				msg ? h('div', { className: 'wx-msg' }, msg) : null,
 				h(Field, { label: 'AppID', hint: '公众号设置 → 基本配置 → 开发者ID(AppID)' },
 					h('input', { type: 'text', value: appId, onChange: e => setAppId(e.target.value), placeholder: 'wx...' }),
 				),
-				h(Field, { label: 'AppSecret', hint: '仅保存在凭据保险箱，保存后此处不回显' },
+				h(Field, { label: 'AppSecret', hint: '保存后不回显；可从保险箱加密读取或手动填写' },
 					h('input', { type: 'password', value: appSecret, onChange: e => setAppSecret(e.target.value), placeholder: '输入 AppSecret' }),
 				),
+				vaultAvailable ? h(Button, { onClick: openVaultPicker, disabled: busy }, '从保险箱选择') : null,
 				h('div', { className: 'wx-toolbar' },
 					h(Button, { variant: 'primary', onClick: save, disabled: busy || !appId || !appSecret }, '保存凭据'),
 					h(Button, { onClick: verify, disabled: busy || !status?.configured }, '测试连接'),
 					h(Button, { variant: 'danger', onClick: clear, disabled: busy || !status?.configured }, '清除'),
 				),
+				vaultOpen ? h(Modal, { title: '从凭据保险箱选择', onClose: () => setVaultOpen(false) },
+					h('p', { className: 'wx-muted wx-small' }, '仅显示已授权本插件访问的凭据；真实 AppSecret 通过加密桥读取，仅留在内存。'),
+					vaultBusy ? h('div', { className: 'wx-muted' }, '读取中…') : null,
+					h(ErrorBar, { message: vaultError }),
+					vaultEntries && vaultEntries.length === 0 ? h('div', { className: 'wx-empty' }, '没有可用的凭据。请在保险箱里编辑凭据，把「可访问插件」设为「微信公众号」。') : null,
+					vaultEntries ? h('div', { className: 'wx-list' }, vaultEntries.map((entry, i) =>
+						h('button', { key: entry.id || i, className: 'wx-list-item', style: { cursor: 'pointer', textAlign: 'left', background: 'transparent', color: 'inherit', border: '1px solid var(--dsw-alias-border,#333)', borderRadius: 8, padding: '10px 12px' }, onClick: () => pickVault(entry) },
+							h('span', { className: 'wx-item-title' }, entry.title || entry.provider || '未命名凭据'),
+							h('span', { className: 'wx-muted wx-small' }, (entry.appId || entry.appid || '') + (entry.category ? ' · ' + entry.category : '')),
+						),
+					)) : null,
+				) : null,
 				h('div', { className: 'wx-hint-box' },
 					h('strong', null, '接入前准备：'),
 					h('ul', null,
