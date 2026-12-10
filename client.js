@@ -216,6 +216,20 @@ window.__ModuleLoader__.load({
 			);
 		}
 
+		// 错误边界：任一子视图渲染抛错时只显示错误条，不再让整个面板变空白。
+		class SafeView extends React.Component {
+			constructor(props) { super(props); this.state = { error: null }; }
+			static getDerivedStateFromError(error) { return { error }; }
+			componentDidCatch(error, info) { console.error('[wechat] render error', error, info); }
+			render() {
+				if (this.state.error) {
+					const m = this.state.error && this.state.error.message ? this.state.error.message : String(this.state.error);
+					return h('div', { className: 'wx-error' }, '界面渲染出错：' + m);
+				}
+				return this.props.children;
+			}
+		}
+
 		// ---- 各标签页 ----
 		function Materials() {
 			const [list, setList] = useState([]);
@@ -852,16 +866,18 @@ window.__ModuleLoader__.load({
 					}, t.label),
 				)),
 				h('div', { className: 'wx-content' },
-					tab === 'materials' ? h(Materials) : null,
-					tab === 'drafts' ? h(Drafts, { onPublished: () => {} }) : null,
-					tab === 'published' ? h(Published) : null,
-					tab === 'settings' ? h(Settings, { status, refreshStatus }) : null,
+					h(SafeView, { key: tab },
+						tab === 'materials' ? h(Materials) : null,
+						tab === 'drafts' ? h(Drafts, { onPublished: () => {} }) : null,
+						tab === 'published' ? h(Published) : null,
+						tab === 'settings' ? h(Settings, { status, refreshStatus }) : null,
+					),
 				),
 			);
 		}
 
 		const STYLE = `
-.wx-root{display:flex;flex-direction:column;height:100%;font-size:13px;color:var(--dsw-alias-fg,#e6e6e6)}
+.wx-root{display:flex;flex-direction:column;height:100%;font-size:13px;color:var(--dsw-alias-fg,#e6e6e6);position:relative}
 .wx-tabs{display:flex;gap:2px;border-bottom:1px solid var(--dsw-alias-border,#333);padding:0 12px;flex:none}
 .wx-tab{appearance:none;border:none;background:transparent;color:var(--dsw-alias-fg-muted,#999);padding:10px 12px;cursor:pointer;border-bottom:2px solid transparent}
 .wx-tab.active{color:var(--dsw-alias-accent,#07c160);border-bottom-color:var(--dsw-alias-accent,#07c160)}
@@ -898,12 +914,12 @@ window.__ModuleLoader__.load({
 .wx-empty{padding:40px;text-align:center;color:var(--dsw-alias-fg-muted,#888)}
 .wx-error{padding:8px 10px;border-radius:6px;background:rgba(255,80,80,.12);color:#ff8a8a}
 .wx-msg{padding:8px 10px;border-radius:6px;background:rgba(7,193,96,.12);color:#5ddb96}
-.wx-modal-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;z-index:1000}
-.wx-modal{width:min(640px,92vw);max-height:88vh;overflow:auto;background:var(--dsw-alias-bg,#1e1e1e);border:1px solid var(--dsw-alias-border,#333);border-radius:10px}
+.wx-modal-backdrop{position:absolute;inset:0;background:rgba(0,0,0,.55);display:flex;align-items:flex-start;justify-content:center;z-index:1000;padding:16px;overflow:auto}
+.wx-modal{position:relative;width:min(640px,100%);max-height:100%;overflow:auto;background:var(--dsw-alias-bg,#1e1e1e);border:1px solid var(--dsw-alias-border,#333);border-radius:10px}
 .wx-modal-head{display:flex;align-items:center;justify-content:space-between;padding:12px 16px;border-bottom:1px solid var(--dsw-alias-border,#333)}
 .wx-modal-body{padding:16px;display:flex;flex-direction:column;gap:12px}
 .wx-modal-foot{display:flex;justify-content:flex-end;gap:8px;padding-top:8px}
-.wx-modal-wide{width:min(860px,94vw)}
+.wx-modal-wide{width:min(860px,100%)}
 .wx-article-tabs{display:flex;gap:4px;flex-wrap:wrap;border-bottom:1px solid var(--dsw-alias-border,#333);padding-bottom:8px}
 .wx-article-tab{appearance:none;border:1px solid var(--dsw-alias-border,#444);background:transparent;color:var(--dsw-alias-fg-muted,#999);border-radius:6px;padding:5px 10px;cursor:pointer;font-size:12px;max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .wx-article-tab.active{background:var(--dsw-alias-accent,#07c160);color:#fff;border-color:var(--dsw-alias-accent,#07c160)}
