@@ -394,9 +394,9 @@ window.__ModuleLoader__.load({
 			}
 
 			const tools = [
-				{ label: 'B', title: '加粗', cmd: 'bold', style: 'font-weight:700' },
-				{ label: 'I', title: '斜体', cmd: 'italic', style: 'font-style:italic' },
-				{ label: 'U', title: '下划线', cmd: 'underline', style: 'text-decoration:underline' },
+				{ label: 'B', title: '加粗', cmd: 'bold', style: { fontWeight: 700 } },
+				{ label: 'I', title: '斜体', cmd: 'italic', style: { fontStyle: 'italic' } },
+				{ label: 'U', title: '下划线', cmd: 'underline', style: { textDecoration: 'underline' } },
 				{ label: 'H2', title: '标题', cmd: 'formatBlock', arg: 'h2' },
 				{ label: 'H3', title: '小标题', cmd: 'formatBlock', arg: 'h3' },
 				{ label: 'P', title: '正文', cmd: 'formatBlock', arg: 'p' },
