@@ -479,13 +479,13 @@ window.__ModuleLoader__.load({
 			);
 		}
 
-		function Drafts({ onPublished }) {
+		function Drafts({ onPublished, publishEnabled }) {
 			const [list, setList] = useState([]);
 			const [total, setTotal] = useState(0);
 			const [offset, setOffset] = useState(0);
 			const [busy, setBusy] = useState(false);
 			const [error, setError] = useState('');
-			const [editor, setEditor] = useState(null); // { mediaId?, articles:[...] }
+			const [editor, setEditor] = useState(null); // { mediaId?, articles:[...], savedCount, signature }
 			const [active, setActive] = useState(0); // 当前编辑的文章序号
 			const [preview, setPreview] = useState(false);
 			const [busyEdit, setBusyEdit] = useState(false);
@@ -515,6 +515,7 @@ window.__ModuleLoader__.load({
 				return {
 					title: '', author: '', digest: '', content: '', coverMediaId: '',
 					contentSourceUrl: '', showCoverPic: true, needOpenComment: false, onlyFansCanComment: false,
+					article_id: '',
 				};
 			}
 			function fromWeChat(a) {
@@ -525,6 +526,7 @@ window.__ModuleLoader__.load({
 					showCoverPic: a.show_cover_pic !== 0,
 					needOpenComment: !!a.need_open_comment,
 					onlyFansCanComment: !!a.only_fans_can_comment,
+					article_id: a.article_id || '',
 				};
 			}
 
@@ -534,32 +536,39 @@ window.__ModuleLoader__.load({
 					loadCovers();
 					const full = await api('/draft/get', { method: 'POST', body: { mediaId: item.media_id } });
 					const items = full.news_item || [];
-					setEditor({
-						mediaId: item.media_id,
-						articles: items.length ? items.map(fromWeChat) : [blankArticle()],
-					});
+					if (!items.length) throw new Error('草稿文章列表为空，已取消编辑以避免覆盖。');
+					setEditor({ mediaId: item.media_id, articles: items.map(fromWeChat), savedCount: items.length, signature: items.map(a => a.article_id || '') });
 				} catch (e) { setError(e.message); }
 			}
 
 			function openCreate() {
 				loadCovers(); setPreview(false); setActive(0);
-				setEditor({ mediaId: '', articles: [blankArticle()] });
+				setEditor({ mediaId: '', articles: [blankArticle()], savedCount: 0, signature: [] });
 			}
 
 			function updateArticle(idx, fields) {
 				setEditor(e => ({ ...e, articles: e.articles.map((a, i) => i === idx ? { ...a, ...fields } : a) }));
 			}
+			function articlePayload(a) {
+				const { article_id, ...fields } = a;
+				return fields;
+			}
+			function dirtyArticles(editor) {
+				return editor.articles.filter((a, i) => a.title || a.content || a.coverMediaId || (!editor.mediaId && i === 0) || (editor.mediaId && editor.signature?.[i]));
+			}
 			function addArticle() {
 				if (editor.articles.length >= 8) { setError('一篇草稿最多 8 篇文章'); return; }
+				if (!editor.mediaId && editor.articles.some(a => !a.title && !a.content && !a.coverMediaId)) { setActive(editor.articles.findIndex(a => !a.title && !a.content && !a.coverMediaId)); setPreview(false); return; }
 				setEditor(e => ({ ...e, articles: [...e.articles, blankArticle()] }));
 				setActive(editor.articles.length);
 				setPreview(false);
 			}
 			function removeArticle(idx) {
 				if (editor.articles.length <= 1) { setError('草稿至少需要一篇文章'); return; }
-				if (!window.confirm('确定删除这篇文章？')) return;
+				if (active < editor.savedCount) { setError('不能删除已保存的文章；可清空标题、正文和封面后再保存，或核对后删除整份草稿。'); return; }
+				if (!window.confirm('确定移除这篇未保存的文章？')) return;
 				setEditor(e => ({ ...e, articles: e.articles.filter((_, i) => i !== idx) }));
-				setActive(Math.min(active, editor.articles.length - 2));
+				setActive(e => Math.min(e, editor.articles.length - 2));
 				setPreview(false);
 			}
 			function moveArticle(idx, dir) {
@@ -572,19 +581,35 @@ window.__ModuleLoader__.load({
 			}
 
 			async function save() {
-				if (editor.articles.some(a => !a.title || !a.content)) { setError('每篇文章的标题和正文都不能为空'); return; }
-				if (editor.articles.some(a => !a.coverMediaId)) { setError('每篇文章都必须选择封面图片：请先在「素材」页上传图片，再在这里选用。'); return; }
+				const pending = dirtyArticles(editor);
+				if (pending.some(a => !a.title || !a.content)) {
+					setActive(editor.articles.indexOf(pending.find(a => !a.title || !a.content)));
+					setError('每篇要保存的文章都需填写标题和正文。'); return;
+				}
+				if (pending.some(a => !a.coverMediaId)) {
+					setActive(editor.articles.indexOf(pending.find(a => !a.coverMediaId)));
+					setError('每篇要保存的文章都必须选择封面图片：请先在「素材」页上传图片。'); return;
+				}
+				if (!pending.length) { setError('没有需要保存的改动。'); return; }
 				setBusyEdit(true); setError('');
 				try {
-					const articles = editor.articles.map(a => ({
-						title: a.title, author: a.author, digest: a.digest, content: a.content,
-						coverMediaId: a.coverMediaId, contentSourceUrl: a.contentSourceUrl,
-						showCoverPic: a.showCoverPic, needOpenComment: a.needOpenComment, onlyFansCanComment: a.onlyFansCanComment,
-					}));
-					if (editor.mediaId) await api('/draft/update', { method: 'POST', body: { mediaId: editor.mediaId, articles } });
-					else await api('/draft/create', { method: 'POST', body: { articles } });
+					const articles = pending.map(articlePayload);
+					let saved;
+					if (!editor.mediaId) {
+						saved = await api('/draft/create', { method: 'POST', body: { articles } });
+					} else {
+						const structural = articles.length !== editor.savedCount || pending.some(a => a.article_id && editor.signature[editor.articles.indexOf(a)] !== a.article_id);
+						if (structural) {
+							if (!window.confirm('已改变文章数量或顺序。将新建草稿并尝试删除旧草稿（media_id 会变更），是否继续？')) return;
+							saved = await api('/draft/update', { method: 'POST', body: { mediaId: editor.mediaId, articles: editor.articles.map(articlePayload), replaceAll: true } });
+						}
+						for (const article of pending) {
+							await api('/draft/update', { method: 'POST', body: { mediaId: editor.mediaId, index: editor.articles.indexOf(article), ...articlePayload(article) } });
+						}
+					}
 					setEditor(null);
 					await load(offset);
+					if (saved?.warning) setError(saved.warning);
 				} catch (e) { setError(e.message); }
 				finally { setBusyEdit(false); }
 			}
@@ -621,7 +646,7 @@ window.__ModuleLoader__.load({
 						),
 						h('div', { className: 'wx-item-actions' },
 							h(Button, { onClick: () => openEdit(item) }, '编辑'),
-							h(Button, { variant: 'primary', onClick: () => doPublish(item.media_id) }, '发布'),
+							publishEnabled ? h(Button, { variant: 'primary', onClick: () => doPublish(item.media_id) }, '发布') : null,
 							h(Button, { variant: 'danger', onClick: () => doDelete(item.media_id) }, '删除'),
 						),
 					),
@@ -702,7 +727,7 @@ window.__ModuleLoader__.load({
 			);
 		}
 
-		function Published() {
+		function Published({ publishEnabled }) {
 			const [list, setList] = useState([]);
 			const [total, setTotal] = useState(0);
 			const [offset, setOffset] = useState(0);
@@ -719,13 +744,13 @@ window.__ModuleLoader__.load({
 					setOffset(o);
 				} catch (e) {
 					setError(e.errcode === 48001
-						? '当前公众号未开通「发布」接口权限（需认证服务号并开通群发/发布能力），已发布列表不可用。素材与草稿功能不受影响。'
+						? '当前公众号未获得此发布接口权限，请检查账号类型、认证及能力开通情况。'
 						: e.message);
 				}
 				finally { setBusy(false); }
 			}, [offset, reloadKey]);
 
-			useEffect(() => { load(0); }, [reloadKey]);
+			useEffect(() => { if (publishEnabled) load(0); }, [reloadKey, publishEnabled]);
 
 			async function doDelete(id) {
 				if (!window.confirm('确定删除该已发布文章？此操作不可逆。')) return;
@@ -733,6 +758,7 @@ window.__ModuleLoader__.load({
 				catch (e) { setError(e.message); }
 			}
 
+			if (!publishEnabled) return h('div', { className: 'wx-section' }, h('p', { className: 'wx-hint-box' }, '本插件尚未启用发布能力，已发布列表和删除入口已停用。素材与草稿操作不受影响。'));
 			return h('div', { className: 'wx-section' },
 				h('div', { className: 'wx-toolbar' },
 					h('span', { className: 'wx-muted' }, `共 ${total} 篇已发布文章`),
@@ -834,6 +860,9 @@ window.__ModuleLoader__.load({
 					status?.configured ? '凭据已配置' : '尚未配置凭据',
 				),
 				h('p', { className: 'wx-muted wx-small' },
+					status?.configured && !status?.publishEnabled ? '当前为素材与草稿模式，未启用发布。凭据已配置不代表接口权限已验证。' : '发布需在插件配置中明确启用，且目标账号具备对应权限。',
+				),
+				h('p', { className: 'wx-muted wx-small' },
 					'可从侧边栏「凭据保险箱」加密读取 AppID/AppSecret（需先安装保险箱并授权本插件）；也可手动填写。凭据只安全存储，不发送到微信以外的服务。',
 				),
 				h(ErrorBar, { message: error }),
@@ -865,7 +894,7 @@ window.__ModuleLoader__.load({
 				h('div', { className: 'wx-hint-box' },
 					h('strong', null, '接入前准备：'),
 					h('ul', null,
-						h('li', null, '需认证服务号（订阅号/未认证号多数接口无权限）。'),
+						h('li', null, '不同账号类型的接口权限不同。发布相关接口默认停用，不以取得 access_token 推断发布权限。'),
 						h('li', null, '把本机公网出口 IP 加入「公众号设置 → 基本配置 → IP 白名单」。'),
 						h('li', null, '素材、草稿、发布接口均通过官方 API 调用，浏览器不直接访问微信。'),
 					),
@@ -887,7 +916,7 @@ window.__ModuleLoader__.load({
 			const tabs = [
 				{ id: 'materials', label: '素材' },
 				{ id: 'drafts', label: '草稿箱' },
-				{ id: 'published', label: '已发布' },
+				...(status?.publishEnabled ? [{ id: 'published', label: '已发布' }] : []),
 				{ id: 'settings', label: '设置' },
 			];
 
@@ -901,8 +930,8 @@ window.__ModuleLoader__.load({
 				h('div', { className: 'wx-content' },
 					h(SafeView, { key: tab },
 						tab === 'materials' ? h(Materials) : null,
-						tab === 'drafts' ? h(Drafts, { onPublished: () => {} }) : null,
-						tab === 'published' ? h(Published) : null,
+						tab === 'drafts' ? h(Drafts, { publishEnabled: status?.publishEnabled === true }) : null,
+						tab === 'published' ? h(Published, { publishEnabled: status?.publishEnabled === true }) : null,
 						tab === 'settings' ? h(Settings, { status, refreshStatus }) : null,
 					),
 				),

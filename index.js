@@ -21,12 +21,15 @@ const MAX_BODY_BYTES = 20 * 1024 * 1024;
 
 function readCredential(record) {
 	if (!record || record.kind !== 'api-key') return null;
-	const appId = record.env?.WECHAT_APP_ID || record.key?.trim();
 	const secret = record.key?.trim();
+	const explicitId = record.env?.WECHAT_APP_ID;
+	const appId = explicitId || secret;
 	if (!appId || !secret) return null;
-	// key 存 AppSecret，env.WECHAT_APP_ID 存 AppID；兼容仅把 appid:secret 写在 key 的情况。
-	const combined = /^([^:\s]+):(.+)$/.exec(secret);
-	if (combined && !record.env?.WECHAT_APP_ID) return { appId: combined[1], appSecret: combined[2] };
+	// 未指定 AppID 时兼容 AppID:AppSecret；已有显式 AppID 则 key 只能是密钥。
+	if (!explicitId) {
+		const combined = /^([^:\s]+):(.+)$/.exec(secret);
+		if (combined) return { appId: combined[1], appSecret: combined[2] };
+	}
 	return { appId, appSecret: secret };
 }
 
@@ -35,6 +38,8 @@ function createService(ctx) {
 	// 按凭据指纹缓存 WeChatClient，避免每次操作都重新获取 access_token。
 	let cachedClient = null;
 	let cachedFingerprint = '';
+	// 仅允许明确的发布权限；未验证的订阅号不从环境变量凭据推断权限。
+	const publishEnabled = ctx.get('config')?.publishEnabled === true;
 
 	function fingerprintOf(record) {
 		return `${record?.kind || ''}\0${record?.key || ''}\0${record?.env?.WECHAT_APP_ID || ''}`;
@@ -44,8 +49,17 @@ function createService(ctx) {
 		const record = await credentials.readRecord(CRED_KEY);
 		return {
 			configured: !!record,
+			publishEnabled,
 			credential: await credentials.describeRecord(CRED_KEY),
 		};
+	}
+
+	function requirePublish() {
+		if (!publishEnabled) {
+			const err = new Error('当前插件未启用公众号发布能力，请使用「素材」「草稿」；是否开放发布以目标公众号的接口权限为准。');
+			err.code = 'WECHAT_PUBLISH_DISABLED';
+			throw err;
+		}
 	}
 
 	function clientFrom(record) {
@@ -63,16 +77,7 @@ function createService(ctx) {
 			cachedClient = clientFrom(record);
 			cachedFingerprint = fp;
 		}
-		try {
-			return await fn(cachedClient);
-		} catch (err) {
-			// access_token 被其他进程踢掉时自动强制刷新并重试一次。
-			if (err instanceof WeChatApiError && (err.errcode === 40001 || err.errcode === 42001)) {
-				await cachedClient.getAccessToken(true);
-				return fn(cachedClient);
-			}
-			throw err;
-		}
+		return fn(cachedClient);
 	}
 
 	return {
@@ -123,7 +128,9 @@ function createService(ctx) {
 		// 上传正文内嵌图片，返回可直接放进正文 HTML 的 url（不占素材库配额）。
 		async uploadContentImage({ filename, bytesBase64 }) {
 			if (!filename || !bytesBase64) throw new Error('缺少文件名或文件内容。');
+			if (!/\.(png|jpe?g)$/i.test(filename)) throw new Error('正文图片仅支持 PNG/JPEG。');
 			const bytes = Buffer.from(bytesBase64, 'base64');
+			if (!bytes.length || bytes.length > 1024 * 1024) throw new Error('正文图片大小必须为 1~1048576 字节。');
 			return withClient(c => c.uploadContentImage(filename, bytes));
 		},
 		// 草稿
@@ -168,7 +175,7 @@ function createService(ctx) {
 			if (list.some(a => !a.title || !a.content)) throw new Error('每篇文章的 title 与 content 都不能为空。');
 			return withClient(c => c.draftAdd(list));
 		},
-		async draftUpdate({ mediaId, articles, index = 0, title, author = '', digest = '', content, coverMediaId = '' }) {
+		async draftUpdate({ mediaId, articles, index = 0, title, author = '', digest = '', content, coverMediaId = '', contentSourceUrl, showCoverPic, needOpenComment, onlyFansCanComment, replaceAll = false }) {
 			if (!mediaId) throw new Error('缺少 mediaId。');
 			let list;
 			if (Array.isArray(articles) && articles.length) {
@@ -183,13 +190,17 @@ function createService(ctx) {
 			// 微信 draft/update 只能原位替换、不能增删或改变篇数。
 			// 多图文整篇替换用「新建 + 删除旧草稿」保证增删/排序都能生效；
 			// 单篇兼容调用仍走原位更新，保留 media_id。
-			if (Array.isArray(articles) && articles.length) {
+			// articles 数组默认原位替换指定文章；只有要求重排结构才重写整份草稿。
+			if (replaceAll === true) {
 				return withClient(async c => {
 					const created = await c.draftAdd(list);
-					try { await c.draftDelete(mediaId); } catch { /* 旧草稿删除失败不影响新草稿 */ }
+					try { await c.draftDelete(mediaId); } catch {
+						return { ...created, warning: '新草稿已创建，但旧草稿未确认删除；请核对草稿箱后再手动清理。' };
+					}
 					return created;
 				});
 			}
+			if (!Number.isInteger(index) || index < 0) throw new Error('index 必须是非负整数。');
 			return withClient(c => c.draftUpdate(mediaId, index, list[0]));
 		},
 		async draftDelete({ mediaId }) {
@@ -198,20 +209,25 @@ function createService(ctx) {
 		},
 		// 发布
 		async publish({ mediaId }) {
+			requirePublish();
 			if (!mediaId) throw new Error('缺少 mediaId。');
 			return withClient(c => c.publishSubmit(mediaId));
 		},
 		async publishList({ offset = 0, count = 20 } = {}) {
+			requirePublish();
 			return withClient(c => c.publishList(offset, count));
 		},
 		async publishCount() {
+			requirePublish();
 			return withClient(c => c.publishCount());
 		},
 		async publishGet({ articleId }) {
+			requirePublish();
 			if (!articleId) throw new Error('缺少 articleId。');
 			return withClient(c => c.publishGet(articleId));
 		},
 		async publishDelete({ articleId }) {
+			requirePublish();
 			if (!articleId) throw new Error('缺少 articleId。');
 			return withClient(c => c.publishDelete(articleId));
 		},
@@ -257,7 +273,7 @@ export function apply(ctx) {
 		},
 		{
 			name: 'wechat_verify',
-			description: '校验微信公众号凭据是否有效（调用微信账号信息接口）。需要已配置 AppID/AppSecret，且出口 IP 在白名单中。',
+			description: '获取 access_token 以验证 AppID、AppSecret 和出口 IP 白名单。不会探测素材、草稿或发布接口权限。',
 			parameters: { type: 'object', properties: {} },
 			output: { schema: { type: 'object' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }] },
 			execute: () => service.verify(),
@@ -353,14 +369,15 @@ export function apply(ctx) {
 		},
 		{
 			name: 'wechat_draft_update',
-			description: '修改已有草稿。mediaId 必填；传 articles 整篇多图文替换，或传单篇的 title+content 替换指定 index（默认 0）。',
+			description: '修改已有草稿的指定 index（默认 0）。传单篇参数或 articles（默认只替换第 0 篇，保留 media_id）；调整全文结构时传 replaceAll: true。',
 			parameters: {
 				type: 'object',
 				properties: {
 					mediaId: { type: 'string', description: '草稿 media_id。' },
-					index: { type: 'number', description: '单篇替换时的文章序号，默认 0。' },
+					index: { type: 'number', description: '要原位替换的文章序号，默认 0。' },
 					articles: articlesProp,
 					...articleProps,
+					replaceAll: { type: 'boolean', description: '重新写入全部文章并尝试删除旧草稿（保留新 media_id）；默认 false。旧稿清理失败时返回 warning。' },
 				},
 				required: ['mediaId'],
 			},
@@ -394,7 +411,7 @@ export function apply(ctx) {
 		},
 		{
 			name: 'wechat_publish',
-			description: '发布草稿到公众号。需要草稿的 media_id，且必须显式传 confirm: true；发布后文章对外可见。',
+			description: '提交发布任务（需插件启用发布并具备权限）。需要 media_id 且显式传入 confirm: true；提交成功不代表已发布。',
 			parameters: {
 				type: 'object',
 				properties: { mediaId: { type: 'string', description: '要发布的草稿 media_id。' }, confirm: confirmProp },
@@ -405,7 +422,7 @@ export function apply(ctx) {
 		},
 		{
 			name: 'wechat_publish_list',
-			description: '列出已发布文章，offset/count 分页。',
+			description: '列出已发布文章，offset/count 分页。需要插件启用发布且账号有对应权限。',
 			parameters: {
 				type: 'object',
 				properties: {
@@ -418,14 +435,14 @@ export function apply(ctx) {
 		},
 		{
 			name: 'wechat_publish_count',
-			description: '查询公众号已发布文章总数。',
+			description: '查询公众号已发布文章总数。需要插件启用发布且账号有对应权限。',
 			parameters: { type: 'object', properties: {} },
 			output: { schema: { type: 'object' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }] },
 			execute: () => service.publishCount(),
 		},
 		{
 			name: 'wechat_publish_delete',
-			description: '删除已发布文章。需要 article_id，且必须显式传 confirm: true，操作不可逆。',
+			description: '删除已发布文章（需插件启用发布并具备权限）。需要 article_id，且必须显式传 confirm: true。',
 			parameters: {
 				type: 'object',
 				properties: { articleId: { type: 'string', description: '已发布文章的 article_id。' }, confirm: confirmProp },
@@ -518,7 +535,7 @@ export function apply(ctx) {
 							send(res, 200, data ?? { ok: true });
 						} catch (err) {
 							const status = err instanceof WeChatApiError ? 502 : 400;
-							send(res, status, { error: err?.message || String(err), errcode: err?.errcode });
+							send(res, status, { error: err?.message || String(err), errcode: err?.errcode, code: err?.code });
 						}
 					},
 				}, `wechat route ${path}`);

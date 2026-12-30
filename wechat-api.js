@@ -20,11 +20,12 @@ function normalizeError(json) {
 	const code = json.errcode;
 	if (code === undefined || code === 0) return null;
 	const messages = {
-		40001: 'AppSecret 错误或 access_token 失效',
+		40001: 'access_token 无效或 AppSecret 不匹配',
 		40013: 'AppID 无效',
+		40014: 'access_token 无效，请核对 AppID 与 AppSecret 是否属于同一公众号',
 		40164: '调用方 IP 不在白名单中，请把当前出口 IP 加入公众号 IP 白名单',
 		40007: 'media_id 无效：封面必须是永久图片素材的 media_id，请先在「素材」页上传图片并选用其 media_id',
-		48001: '接口未授权，公众号类型/权限不足（多数接口需认证服务号）',
+		48001: '接口未授权，请在公众号后台核对账号类型、认证状态和该接口权限',
 		45009: '接口调用频率超限',
 	};
 	const hint = messages[code] ? `（${messages[code]}）` : '';
@@ -37,6 +38,7 @@ export class WeChatClient {
 		this.appSecret = appSecret;
 		this.fetch = fetchImpl;
 		this.tokenCache = { token: null, expiresAt: 0 };
+		this.tokenResetAt = 0;
 		this._tokenPromise = null;
 	}
 
@@ -66,9 +68,25 @@ export class WeChatClient {
 	}
 
 	async getAccessToken(force = false) {
-		if (!force && this.tokenCache.token && Date.now() < this.tokenCache.expiresAt) return this.tokenCache.token;
+		// 一次强制刷新只淘汰调用前已缓存的 token，避免并发失效请求重复刷新。
+		if (force) {
+			this.tokenCache = { token: null, expiresAt: 0 };
+			this.tokenResetAt = this._tokenPromise ? Number.POSITIVE_INFINITY : Date.now();
+		}
+		if (this.tokenCache.token && Date.now() < this.tokenCache.expiresAt) return this.tokenCache.token;
 		if (this._tokenPromise) return this._tokenPromise;
-		this._tokenPromise = this._fetchToken().finally(() => { this._tokenPromise = null; });
+		const pending = this._fetchToken();
+		// 在途签发若跨越强制失效，丢弃本次结果，不能回填旧缓存。
+		const stale = this.tokenResetAt === Number.POSITIVE_INFINITY;
+		this._tokenPending = pending;
+		pending.then(() => {
+			if (this._tokenPending === pending && stale) this.tokenCache = { token: null, expiresAt: 0 };
+		}, () => {});
+		this._tokenPromise = pending.finally(() => {
+			if (this._tokenPending === pending) this._tokenPending = null;
+			this.tokenResetAt = 0;
+			this._tokenPromise = null;
+		});
 		return this._tokenPromise;
 	}
 
@@ -79,9 +97,10 @@ export class WeChatClient {
 		const err = normalizeError(json);
 		if (err) throw err;
 		if (!json.access_token) throw new WeChatApiError('获取 access_token 失败：响应中没有 access_token', undefined, json);
+		const issuedAt = Date.now();
 		this.tokenCache = {
 			token: json.access_token,
-			expiresAt: Date.now() + Math.max(60, (json.expires_in || 7200) - 300) * 1000,
+			expiresAt: issuedAt + Math.max(60, (json.expires_in || 7200) - 300) * 1000,
 		};
 		return this.tokenCache.token;
 	}
@@ -96,11 +115,22 @@ export class WeChatClient {
 			init.headers['Content-Type'] = 'application/json; charset=utf-8';
 			init.body = JSON.stringify(body);
 		}
-		const res = await this._fetch(url.toString(), init);
-		const json = await this._json(res);
-		const err = normalizeError(json);
-		if (err) throw err;
-		return json;
+		// 只重试已被服务端明确拒绝的过期凭据。媒体上传等不幂等 POST 禁止自动重放。
+		for (let attempt = 0; ; attempt++) {
+			const res = await this._fetch(url.toString(), init);
+			const json = await this._json(res);
+			const err = normalizeError(json);
+			if (!err) return json;
+			if (err.errcode === 40014 || err.errcode === 42001 || (method === 'GET' && err.errcode === 40001)) {
+				if (attempt === 0) {
+					const refreshed = await this.getAccessToken(true);
+							url.searchParams.set('access_token', refreshed);
+					continue;
+				}
+				err.message = `刷新后仍为微信接口错误 ${err.errcode}: ${json.errmsg || '未知错误'}（请确认 AppID/AppSecret 对应同一公众号）`;
+			}
+			throw err;
+		}
 	}
 
 	/**  multipart/form-data 上传永久素材。fileBytes 为 Buffer/Uint8Array，filename 含扩展名。 */
